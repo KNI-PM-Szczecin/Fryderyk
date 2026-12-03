@@ -79,7 +79,8 @@ class CardsCog(commands.Cog):
     def _public_channel_ids(guild):
         everyone = guild.default_role
         ids = [c.id for c in guild.channels if c.permissions_for(everyone).view_channel]
-        ids += [t.id for t in guild.threads if t.parent and t.parent.permissions_for(everyone).view_channel]
+        ids += [t.id for t in guild.threads
+                if not t.is_private() and t.parent and t.parent.permissions_for(everyone).view_channel]
         return ids
 
     def _names(self, guild, ids):
@@ -180,7 +181,8 @@ class CardsCog(commands.Cog):
         sem = self._period(guild, period)
         metric = metric if metric in wrapped.METRICS else "wiadomosci"
         limit = max(3, min(TOP_MAX, int(limit or TOP_DEFAULT)))
-        lb = await asyncio.to_thread(wrapped.leaderboard, self._q, guild.id, sem, metric, limit, me_id)
+        lb = await asyncio.to_thread(wrapped.leaderboard, self._q, guild.id, sem, metric, limit, me_id,
+                                     self._public_channel_ids(guild))
         if not lb["rows"]:
             raise ValueError("w tym okresie nie ma jeszcze czego rankować")
         ids = [u for _, u, _ in lb["rows"]] + ([lb["mine"][1]] if lb.get("mine") else [])

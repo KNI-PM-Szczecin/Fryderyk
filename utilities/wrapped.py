@@ -7,6 +7,9 @@ returning a list of dicts (Database.fetch_all_dict in the bot), so it can be
 exercised against the real database with plain psycopg2.
 
 Counting rules:
+- public channels only: every number comes from channels @everyone can read
+  (`%(pub)s`, passed in by the caller). Private channels (#rada-koła, private
+  sections...) are logged but never feed a public card - not even as counts;
 - messages: originals only (`NOT is_edited` - edits are logged as new rows),
   humans only (`NOT is_bot`), one guild, [start, end) in Europe/Warsaw.
   Exception: a personal card asked for a bot (Fryderyk's own, %(me)s) also
@@ -83,6 +86,7 @@ msgs AS (
     FROM messages
     WHERE guild_id = %(g)s AND date >= %(s)s AND date < %(e)s
       AND (NOT is_bot OR user_id = %(me)s) AND NOT is_edited
+      AND channel_id = ANY(%(pub)s)
 )"""
 _REACTS = """
 reacts AS (
@@ -97,6 +101,7 @@ reacts AS (
       AND ev.date >= %(s)s AND ev.date < %(e)s
       AND NOT ev.is_bot AND (NOT m.is_bot OR m.user_id = %(me)s)
       AND ev.user_id <> m.user_id
+      AND m.channel_id = ANY(%(pub)s)
 )"""
 
 
@@ -105,8 +110,8 @@ def _one(rows):
 
 
 def user_stats(q, guild_id, user_id, sem: Semester, public_channels=()):
-    """public_channels: ids readable by @everyone - only these may show up as
-    channel names or quoted text (cards are posted publicly). Counts use all."""
+    """public_channels: ids readable by @everyone - the only channels counted or
+    shown (cards are posted publicly). Empty -> nothing counts (fail closed)."""
     p = {"g": guild_id, "u": user_id, "me": user_id, "s": sem.start, "e": sem.end, "pub": list(public_channels) or [0]}
     out = {"user_id": user_id, "semester": sem.name}
 
@@ -134,7 +139,7 @@ def user_stats(q, guild_id, user_id, sem: Semester, public_channels=()):
     out["streak"] = best
 
     ch = _one(q(f"""WITH {_MSGS}
-        SELECT channel_name, count(*) AS n FROM msgs WHERE user_id = %(u)s AND channel_id = ANY(%(pub)s)
+        SELECT channel_name, count(*) AS n FROM msgs WHERE user_id = %(u)s
         GROUP BY channel_name ORDER BY n DESC LIMIT 1""", p))
     out["top_channel"] = (ch["channel_name"], int(ch["n"])) if ch else None
 
@@ -168,7 +173,7 @@ def user_stats(q, guild_id, user_id, sem: Semester, public_channels=()):
 
     best_msg = _one(q(f"""WITH {_REACTS}
         SELECT discord_id, message, channel_name, msg_date, count(DISTINCT reactor) AS n
-        FROM reacts WHERE author = %(u)s AND coalesce(message, '') <> '' AND channel_id = ANY(%(pub)s)
+        FROM reacts WHERE author = %(u)s AND coalesce(message, '') <> ''
         GROUP BY discord_id, message, channel_name, msg_date
         ORDER BY n DESC, msg_date DESC LIMIT 1""", p))
     out["best_message"] = dict(best_msg) if best_msg else None
@@ -205,7 +210,7 @@ def server_stats(q, guild_id, sem: Semester, public_channels=()):
     out["top_talkers"] = [(r["user_id"], int(r["n"])) for r in q(f"""WITH {_MSGS}
         SELECT user_id, count(*) AS n FROM msgs GROUP BY user_id ORDER BY n DESC LIMIT 5""", p)]
     out["top_channels"] = [(r["channel_name"], int(r["n"])) for r in q(f"""WITH {_MSGS}
-        SELECT channel_name, count(*) AS n FROM msgs WHERE channel_id = ANY(%(pub)s)
+        SELECT channel_name, count(*) AS n FROM msgs
         GROUP BY channel_name ORDER BY n DESC LIMIT 3""", p)]
     day = _one(q(f"""WITH {_MSGS}
         SELECT (date AT TIME ZONE 'Europe/Warsaw')::date AS d, count(*) AS n FROM msgs
@@ -224,7 +229,7 @@ def server_stats(q, guild_id, sem: Semester, public_channels=()):
         SELECT emoji, count(*) AS n FROM reacts GROUP BY emoji ORDER BY n DESC LIMIT 5""", p)]
     best = _one(q(f"""WITH {_REACTS}
         SELECT author, discord_id, message, channel_name, msg_date, count(DISTINCT reactor) AS n
-        FROM reacts WHERE coalesce(message, '') <> '' AND channel_id = ANY(%(pub)s)
+        FROM reacts WHERE coalesce(message, '') <> ''
         GROUP BY author, discord_id, message, channel_name, msg_date
         ORDER BY n DESC, msg_date DESC LIMIT 1""", p))
     out["best_message"] = dict(best) if best else None
@@ -241,7 +246,7 @@ def server_stats(q, guild_id, sem: Semester, public_channels=()):
         out["voice_since"] = _voice_since(q, p)
         first = _one(q(f"""WITH {_MSGS}
             SELECT user_id, message, channel_name, date FROM msgs
-            WHERE channel_id = ANY(%(pub)s) AND coalesce(message, '') <> ''
+            WHERE coalesce(message, '') <> ''
             ORDER BY date LIMIT 1""", p))
         out["first_message"] = dict(first) if first else None
     return out
@@ -274,14 +279,15 @@ METRICS = {
 }
 
 
-def leaderboard(q, guild_id, sem: Semester, metric="wiadomosci", limit=15, me=None):
+def leaderboard(q, guild_id, sem: Semester, metric="wiadomosci", limit=15, me=None, public_channels=()):
     """
     Long ranking ("topka") for one metric: humans only. Returns
     {"rows": [(rank, user_id, value)], "total": participants, "mine": (rank, user_id, value) | None,
      "sum": value summed over everyone}. `mine` is set only when `me` is ranked but outside the top `limit`.
-    Voice values are hours (voice logging started 2026-05-29).
+    Voice values are hours (voice logging started 2026-05-29). Messages and reactions
+    count public channels only (see module docstring).
     """
-    p = {"g": guild_id, "me": 0, "s": sem.start, "e": sem.end}
+    p = {"g": guild_id, "me": 0, "s": sem.start, "e": sem.end, "pub": list(public_channels) or [0]}
     if metric == "voice":
         base = """v AS (SELECT user_id, sum(time_on) / 3600.0 AS val FROM voice
                    WHERE guild_id = %(g)s AND date_join >= %(s)s AND date_join < %(e)s AND NOT is_bot
